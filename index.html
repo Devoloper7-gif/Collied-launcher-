@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<meta name="color-scheme" content="dark">
+<title>Collied Launcher</title>
+<style>
+/* critical: first paint is pure black + clock, before any other file loads */
+html,body{margin:0;height:100%;background:#000;overflow:hidden}
+html.sys,html.sys body{background:transparent}
+#time{font:200 clamp(76px,27vw,118px)/1 Roboto,system-ui,sans-serif;color:#f2f2f2;text-align:center;margin-top:clamp(90px,17vh,150px);letter-spacing:-.04em}
+</style>
+<script>
+/* tiny inline boot: apply saved wallpaper mode + paint the time immediately */
+try{
+  var s=JSON.parse(localStorage.getItem('cl.set')||'{}');
+  if(s.bg==='system')document.documentElement.classList.add('sys');
+  window.__c24=(s.c24==null)?!new Intl.DateTimeFormat([],{hour:'numeric'}).resolvedOptions().hour12:!!s.c24;
+}catch(e){window.__c24=true}
+</script>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<main id="home">
+  <section id="clock">
+    <div id="time">--:--</div>
+    <div id="date"></div>
+  </section>
+  <div id="hint" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 15l6-6 6 6"/></svg></div>
+  <div id="dockwrap"><nav id="dock" aria-label="Dock"></nav></div>
+</main>
+
+<section id="drawer" aria-hidden="true">
+  <header id="dh">
+    <div class="grab"></div>
+    <div class="hrow">
+      <form id="sf" autocomplete="off">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
+        <input id="q" type="text" enterkeyhint="go" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="Search apps" aria-label="Search apps">
+        <button type="button" id="qc" aria-label="Clear search" hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+      </form>
+      <button id="gear" aria-label="Settings"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h10M18 7h2M4 17h2M10 17h10"/><circle cx="16" cy="7" r="2"/><circle cx="8" cy="17" r="2"/></svg></button>
+    </div>
+  </header>
+  <div id="list"></div>
+  <div id="idx" aria-hidden="true"></div>
+  <div id="bubble" aria-hidden="true"></div>
+</section>
+
+<div id="scrim"></div>
+<div id="menu" class="sheet" role="dialog" aria-label="App actions"></div>
+
+<section id="pg-set" class="page" aria-hidden="true">
+  <header class="ph">
+    <button class="bk" data-back aria-label="Back"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 5l-7 7 7 7"/></svg></button>
+    <h1>Settings</h1>
+  </header>
+  <div class="pb">
+    <div class="grp"><div class="lbl">Wallpaper</div>
+      <div class="seg" data-k="bg"><button data-v="black">Pure black</button><button data-v="system">System</button></div>
+    </div>
+    <div class="grp"><div class="lbl">Clock</div>
+      <div class="seg" data-k="c24"><button data-v="24">24-hour</button><button data-v="12">12-hour</button></div>
+    </div>
+    <div class="grp"><div class="lbl">Apps</div>
+      <button class="rowl" id="go-hidden"><span>Hidden apps</span><span class="cnt" id="hid-cnt">0</span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 5l7 7-7 7"/></svg></button>
+    </div>
+    <div class="grp"><div class="lbl">Motion</div>
+      <div class="rowl"><span>Wake animation</span><button class="sw" id="sw-wake" role="switch" aria-label="Wake animation"><i></i></button></div>
+    </div>
+    <p class="ver">Collied Launcher v1.0</p>
+  </div>
+</section>
+
+<section id="pg-hid" class="page" aria-hidden="true">
+  <header class="ph">
+    <button class="bk" data-back aria-label="Back"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 5l-7 7 7 7"/></svg></button>
+    <h1>Hidden apps</h1>
+  </header>
+  <div class="pb" id="hid-list"></div>
+</section>
+
+<div id="toast" role="status"></div>
+
+<script>
+/* paint the time now; app.js takes over right after */
+(function(){var d=new Date(),h=d.getHours(),m=d.getMinutes(),p=function(n){return n<10?'0'+n:''+n};
+var t=document.getElementById('time');t.textContent=window.__c24?p(h)+':'+p(m):((h%12)||12)+':'+p(m);})();
+</script>
+<script src="app.js" defer></script>
+</body>
+</html>

@@ -1,0 +1,8 @@
+{
+  "appId": "com.collied.launcher",
+  "appName": "Collied Launcher",
+  "webDir": "www",
+  "server": {
+    "androidScheme": "https"
+  }
+}

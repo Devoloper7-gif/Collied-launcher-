@@ -1,0 +1,13 @@
+{
+  "name": "collied-launcher",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Collied Launcher - personal Android home-screen launcher (Capacitor WebView UI + small Java layer)",
+  "dependencies": {
+    "@capacitor/android": "6.2.4",
+    "@capacitor/core": "6.2.4"
+  },
+  "devDependencies": {
+    "@capacitor/cli": "6.2.4"
+  }
+}
