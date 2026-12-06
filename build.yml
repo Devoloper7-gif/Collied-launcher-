@@ -1,0 +1,635 @@
+name: Build APK
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Install npm deps
+        run: npm ci --no-audit --no-fund
+
+      - name: Add Android platform
+        run: npx cap add android
+
+      - name: Write native Java files
+        run: |
+          set -e
+          mkdir -p "$(dirname 'android/app/src/main/java/com/collied/launcher/MainActivity.java')"
+          cat > 'android/app/src/main/java/com/collied/launcher/MainActivity.java' <<'JAVA_MAIN_EOF'
+          package com.collied.launcher;
+
+          import android.content.BroadcastReceiver;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.IntentFilter;
+          import android.graphics.Color;
+          import android.os.Bundle;
+          import android.view.View;
+          import android.view.Window;
+          import android.webkit.WebView;
+
+          import androidx.core.content.ContextCompat;
+
+          import com.getcapacitor.Bridge;
+          import com.getcapacitor.BridgeActivity;
+
+          public class MainActivity extends BridgeActivity {
+
+              private BroadcastReceiver unlockReceiver;
+
+              @Override
+              public void onCreate(Bundle savedInstanceState) {
+                  registerPlugin(LauncherPlugin.class);
+                  super.onCreate(savedInstanceState);
+
+                  Window w = getWindow();
+                  w.setStatusBarColor(Color.BLACK);
+                  w.setNavigationBarColor(Color.BLACK);
+                  String mode = getSharedPreferences(LauncherPlugin.PREFS, Context.MODE_PRIVATE).getString("wallpaper", "black");
+                  LauncherPlugin.applyWallpaper(this, mode);
+
+                  Bridge b = getBridge();
+                  if (b != null && b.getWebView() != null) {
+                      WebView v = b.getWebView();
+                      v.setBackgroundColor(Color.TRANSPARENT);
+                      v.setOverScrollMode(View.OVER_SCROLL_NEVER);
+                      v.setVerticalScrollBarEnabled(false);
+                      v.setHorizontalScrollBarEnabled(false);
+                  }
+
+                  unlockReceiver = new BroadcastReceiver() {
+                      @Override
+                      public void onReceive(Context context, Intent intent) {
+                          callJs("window.__wake&&window.__wake()");
+                      }
+                  };
+                  ContextCompat.registerReceiver(this, unlockReceiver, new IntentFilter(Intent.ACTION_USER_PRESENT),
+                          ContextCompat.RECEIVER_EXPORTED);
+              }
+
+              @Override
+              public void onResume() {
+                  super.onResume();
+                  callJs("window.__resume&&window.__resume()");
+              }
+
+              @Override
+              protected void onNewIntent(Intent intent) {
+                  super.onNewIntent(intent);
+                  if (intent != null && Intent.ACTION_MAIN.equals(intent.getAction())
+                          && intent.hasCategory(Intent.CATEGORY_HOME)) {
+                      callJs("window.__home&&window.__home()");
+                  }
+              }
+
+              // A launcher must never finish on Back: let the UI close drawer/menus instead.
+              @SuppressWarnings("deprecation")
+              @Override
+              public void onBackPressed() {
+                  callJs("window.__back&&window.__back()");
+              }
+
+              @Override
+              public void onDestroy() {
+                  try {
+                      if (unlockReceiver != null) unregisterReceiver(unlockReceiver);
+                  } catch (Exception ignored) {
+                  }
+                  unlockReceiver = null;
+                  super.onDestroy();
+              }
+
+              private void callJs(final String js) {
+                  Bridge b = getBridge();
+                  if (b == null) return;
+                  final WebView v = b.getWebView();
+                  if (v == null) return;
+                  v.post(new Runnable() {
+                      @Override
+                      public void run() {
+                          v.evaluateJavascript(js, null);
+                      }
+                  });
+              }
+          }
+          JAVA_MAIN_EOF
+          mkdir -p "$(dirname 'android/app/src/main/java/com/collied/launcher/LauncherPlugin.java')"
+          cat > 'android/app/src/main/java/com/collied/launcher/LauncherPlugin.java' <<'JAVA_PLUGIN_EOF'
+          package com.collied.launcher;
+
+          import android.app.Activity;
+          import android.content.BroadcastReceiver;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.IntentFilter;
+          import android.content.SharedPreferences;
+          import android.content.pm.ApplicationInfo;
+          import android.content.pm.PackageInfo;
+          import android.content.pm.PackageManager;
+          import android.content.pm.ResolveInfo;
+          import android.graphics.Bitmap;
+          import android.graphics.Canvas;
+          import android.graphics.Color;
+          import android.graphics.drawable.AdaptiveIconDrawable;
+          import android.graphics.drawable.ColorDrawable;
+          import android.graphics.drawable.Drawable;
+          import android.net.Uri;
+          import android.provider.MediaStore;
+          import android.provider.Settings;
+          import android.util.Base64;
+          import android.view.HapticFeedbackConstants;
+          import android.webkit.WebView;
+
+          import androidx.core.content.ContextCompat;
+
+          import com.getcapacitor.JSArray;
+          import com.getcapacitor.JSObject;
+          import com.getcapacitor.Plugin;
+          import com.getcapacitor.PluginCall;
+          import com.getcapacitor.PluginMethod;
+          import com.getcapacitor.annotation.CapacitorPlugin;
+
+          import java.io.ByteArrayOutputStream;
+          import java.io.File;
+          import java.io.FileOutputStream;
+          import java.nio.file.Files;
+          import java.util.HashSet;
+          import java.util.List;
+          import java.util.Set;
+
+          @CapacitorPlugin(name = "Launcher")
+          public class LauncherPlugin extends Plugin {
+
+              static final String PREFS = "collied_launcher";
+              private static final int ICON_PX = 96;
+
+              private BroadcastReceiver pkgReceiver;
+              private File iconDir;
+
+              @Override
+              public void load() {
+                  iconDir = new File(getContext().getFilesDir(), "icons");
+                  iconDir.mkdirs();
+
+                  pkgReceiver = new BroadcastReceiver() {
+                      @Override
+                      public void onReceive(Context context, Intent intent) {
+                          String action = intent.getAction();
+                          if (action == null) return;
+                          // REMOVED + REPLACING is the first half of an update; ADDED/REPLACED follows.
+                          if (Intent.ACTION_PACKAGE_REMOVED.equals(action)
+                                  && intent.getBooleanExtra(Intent.EXTRA_REPLACING, false)) {
+                              return;
+                          }
+                          Uri data = intent.getData();
+                          JSObject o = new JSObject();
+                          o.put("pkg", data != null ? data.getSchemeSpecificPart() : "");
+                          o.put("action", action);
+                          notifyListeners("packagesChanged", o);
+                      }
+                  };
+                  IntentFilter f = new IntentFilter();
+                  f.addAction(Intent.ACTION_PACKAGE_ADDED);
+                  f.addAction(Intent.ACTION_PACKAGE_REMOVED);
+                  f.addAction(Intent.ACTION_PACKAGE_REPLACED);
+                  f.addAction(Intent.ACTION_PACKAGE_CHANGED);
+                  f.addDataScheme("package");
+                  ContextCompat.registerReceiver(getContext(), pkgReceiver, f, ContextCompat.RECEIVER_EXPORTED);
+              }
+
+              @Override
+              protected void handleOnDestroy() {
+                  try {
+                      if (pkgReceiver != null) getContext().unregisterReceiver(pkgReceiver);
+                  } catch (Exception ignored) {
+                  }
+                  pkgReceiver = null;
+              }
+
+              /* ---------------- app list ---------------- */
+
+              @PluginMethod
+              public void getApps(PluginCall call) {
+                  try {
+                      PackageManager pm = getContext().getPackageManager();
+                      Intent main = new Intent(Intent.ACTION_MAIN, null);
+                      main.addCategory(Intent.CATEGORY_LAUNCHER);
+                      List<ResolveInfo> list = pm.queryIntentActivities(main, 0);
+
+                      String self = getContext().getPackageName();
+                      Set<String> seen = new HashSet<>();
+                      JSArray arr = new JSArray();
+                      for (ResolveInfo ri : list) {
+                          if (ri.activityInfo == null) continue;
+                          String pkg = ri.activityInfo.packageName;
+                          if (pkg.equals(self) || !seen.add(pkg)) continue;
+                          CharSequence label = ri.loadLabel(pm);
+                          int flags = ri.activityInfo.applicationInfo.flags;
+                          boolean sys = (flags & ApplicationInfo.FLAG_SYSTEM) != 0
+                                  && (flags & ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) == 0;
+                          JSObject o = new JSObject();
+                          o.put("p", pkg);
+                          o.put("l", label != null ? label.toString() : pkg);
+                          o.put("s", sys);
+                          arr.put(o);
+                      }
+                      pruneIcons(seen);
+                      JSObject res = new JSObject();
+                      res.put("apps", arr);
+                      call.resolve(res);
+                  } catch (Exception e) {
+                      call.reject("getApps failed: " + e.getMessage());
+                  }
+              }
+
+              /* ---------------- icons (disk cached, one folder per package) ---------------- */
+
+              @PluginMethod
+              public void getIcons(PluginCall call) {
+                  try {
+                      JSArray pkgs = call.getArray("pkgs");
+                      JSObject out = new JSObject();
+                      if (pkgs != null) {
+                          for (int i = 0; i < pkgs.length(); i++) {
+                              String pkg = pkgs.getString(i);
+                              String data = iconData(pkg);
+                              if (data != null) out.put(pkg, data);
+                          }
+                      }
+                      JSObject res = new JSObject();
+                      res.put("icons", out);
+                      call.resolve(res);
+                  } catch (Exception e) {
+                      call.reject("getIcons failed: " + e.getMessage());
+                  }
+              }
+
+              private String iconData(String pkg) {
+                  try {
+                      PackageManager pm = getContext().getPackageManager();
+                      PackageInfo pi = pm.getPackageInfo(pkg, 0);
+                      File dir = new File(iconDir, pkg);
+                      File file = new File(dir, pi.lastUpdateTime + ".png");
+                      byte[] bytes;
+                      if (file.exists() && file.length() > 0) {
+                          bytes = Files.readAllBytes(file.toPath());
+                      } else {
+                          Drawable d = null;
+                          Intent launch = pm.getLaunchIntentForPackage(pkg);
+                          if (launch != null) {
+                              ResolveInfo ri = pm.resolveActivity(launch, 0);
+                              if (ri != null) d = ri.loadIcon(pm);
+                          }
+                          if (d == null) d = pm.getApplicationIcon(pkg);
+                          Bitmap bm = render(d);
+                          ByteArrayOutputStream bos = new ByteArrayOutputStream();
+                          bm.compress(Bitmap.CompressFormat.PNG, 100, bos);
+                          bytes = bos.toByteArray();
+                          bm.recycle();
+                          dir.mkdirs();
+                          File[] old = dir.listFiles();
+                          if (old != null) for (File f : old) f.delete();
+                          FileOutputStream fos = new FileOutputStream(file);
+                          fos.write(bytes);
+                          fos.close();
+                      }
+                      return "data:image/png;base64," + Base64.encodeToString(bytes, Base64.NO_WRAP);
+                  } catch (Exception e) {
+                      return null;
+                  }
+              }
+
+              /** Draws adaptive icons without the OEM mask (full-bleed square); the UI applies one consistent squircle. */
+              private Bitmap render(Drawable src) {
+                  Drawable d = src;
+                  Drawable.ConstantState cs = src.getConstantState();
+                  if (cs != null) d = cs.newDrawable().mutate();
+                  Bitmap bm = Bitmap.createBitmap(ICON_PX, ICON_PX, Bitmap.Config.ARGB_8888);
+                  Canvas c = new Canvas(bm);
+                  if (d instanceof AdaptiveIconDrawable) {
+                      AdaptiveIconDrawable a = (AdaptiveIconDrawable) d;
+                      int layer = ICON_PX * 3 / 2;
+                      int off = -(layer - ICON_PX) / 2;
+                      Drawable bg = a.getBackground();
+                      Drawable fg = a.getForeground();
+                      if (bg != null) {
+                          bg.setBounds(off, off, off + layer, off + layer);
+                          bg.draw(c);
+                      }
+                      if (fg != null) {
+                          fg.setBounds(off, off, off + layer, off + layer);
+                          fg.draw(c);
+                      }
+                  } else {
+                      d.setBounds(0, 0, ICON_PX, ICON_PX);
+                      d.draw(c);
+                  }
+                  return bm;
+              }
+
+              private void pruneIcons(Set<String> valid) {
+                  File[] dirs = iconDir.listFiles();
+                  if (dirs == null) return;
+                  for (File d : dirs) {
+                      if (!valid.contains(d.getName())) deleteRec(d);
+                  }
+              }
+
+              private void deleteRec(File f) {
+                  File[] kids = f.listFiles();
+                  if (kids != null) for (File k : kids) deleteRec(k);
+                  f.delete();
+              }
+
+              /* ---------------- actions ---------------- */
+
+              @PluginMethod
+              public void launchApp(PluginCall call) {
+                  String pkg = call.getString("pkg");
+                  if (pkg == null) {
+                      call.reject("pkg missing");
+                      return;
+                  }
+                  try {
+                      Intent i = getContext().getPackageManager().getLaunchIntentForPackage(pkg);
+                      if (i == null) {
+                          call.reject("No launch intent");
+                          return;
+                      }
+                      i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED);
+                      getContext().startActivity(i);
+                      call.resolve();
+                  } catch (Exception e) {
+                      call.reject("launch failed: " + e.getMessage());
+                  }
+              }
+
+              @PluginMethod
+              public void openAppInfo(PluginCall call) {
+                  String pkg = call.getString("pkg");
+                  if (pkg == null) {
+                      call.reject("pkg missing");
+                      return;
+                  }
+                  try {
+                      Intent i = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", pkg, null));
+                      i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                      getContext().startActivity(i);
+                      call.resolve();
+                  } catch (Exception e) {
+                      call.reject("app info failed: " + e.getMessage());
+                  }
+              }
+
+              @PluginMethod
+              public void uninstall(PluginCall call) {
+                  String pkg = call.getString("pkg");
+                  if (pkg == null) {
+                      call.reject("pkg missing");
+                      return;
+                  }
+                  try {
+                      Intent i = new Intent(Intent.ACTION_DELETE, Uri.fromParts("package", pkg, null));
+                      i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                      getContext().startActivity(i);
+                      call.resolve();
+                  } catch (Exception e) {
+                      call.reject("uninstall failed: " + e.getMessage());
+                  }
+              }
+
+              @PluginMethod
+              public void getDefaults(PluginCall call) {
+                  JSObject o = new JSObject();
+                  o.put("dialer", resolvePkg(new Intent(Intent.ACTION_DIAL)));
+                  o.put("sms", resolvePkg(new Intent(Intent.ACTION_SENDTO, Uri.parse("smsto:"))));
+                  Intent web = new Intent(Intent.ACTION_VIEW, Uri.parse("https://example.com"));
+                  web.addCategory(Intent.CATEGORY_BROWSABLE);
+                  o.put("browser", resolvePkg(web));
+                  o.put("camera", resolvePkg(new Intent(MediaStore.ACTION_IMAGE_CAPTURE)));
+                  o.put("settings", resolvePkg(new Intent(Settings.ACTION_SETTINGS)));
+                  call.resolve(o);
+              }
+
+              private String resolvePkg(Intent i) {
+                  try {
+                      ResolveInfo ri = getContext().getPackageManager().resolveActivity(i, PackageManager.MATCH_DEFAULT_ONLY);
+                      if (ri == null || ri.activityInfo == null) return "";
+                      String p = ri.activityInfo.packageName;
+                      return "android".equals(p) ? "" : p;
+                  } catch (Exception e) {
+                      return "";
+                  }
+              }
+
+              @PluginMethod
+              public void haptic(PluginCall call) {
+                  final String kind = call.getString("kind", "tick");
+                  final int type = "long".equals(kind) ? HapticFeedbackConstants.LONG_PRESS : HapticFeedbackConstants.CLOCK_TICK;
+                  try {
+                      final WebView v = getBridge().getWebView();
+                      if (v != null) {
+                          getActivity().runOnUiThread(new Runnable() {
+                              @Override
+                              public void run() {
+                                  v.performHapticFeedback(type);
+                              }
+                          });
+                      }
+                  } catch (Exception ignored) {
+                  }
+                  call.resolve();
+              }
+
+              @PluginMethod
+              public void setWallpaper(PluginCall call) {
+                  final String mode = "system".equals(call.getString("mode", "black")) ? "system" : "black";
+                  getContext().getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putString("wallpaper", mode).apply();
+                  getActivity().runOnUiThread(new Runnable() {
+                      @Override
+                      public void run() {
+                          applyWallpaper(getActivity(), mode);
+                      }
+                  });
+                  call.resolve();
+              }
+
+              /** system = transparent window (wallpaper shows through the transparent WebView); black = opaque black window. */
+              static void applyWallpaper(Activity a, String mode) {
+                  a.getWindow().setBackgroundDrawable(new ColorDrawable("system".equals(mode) ? Color.TRANSPARENT : Color.BLACK));
+              }
+          }
+          JAVA_PLUGIN_EOF
+
+      - name: Write resources (theme, icon)
+        run: |
+          set -e
+          mkdir -p "$(dirname 'android/app/src/main/res/values/styles.xml')"
+          cat > 'android/app/src/main/res/values/styles.xml' <<'XML_STYLES_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <!-- Dark base. Window is opaque black by default; LauncherPlugin switches it to transparent for "System" wallpaper mode. -->
+              <style name="AppTheme" parent="Theme.AppCompat.NoActionBar">
+                  <item name="android:windowBackground">@android:color/black</item>
+                  <item name="android:windowShowWallpaper">true</item>
+                  <item name="android:statusBarColor">@android:color/black</item>
+                  <item name="android:navigationBarColor">@android:color/black</item>
+                  <item name="android:windowLightStatusBar">false</item>
+              </style>
+              <style name="AppTheme.NoActionBar" parent="AppTheme">
+                  <item name="windowActionBar">false</item>
+                  <item name="windowNoTitle">true</item>
+              </style>
+              <style name="AppTheme.NoActionBarLaunch" parent="AppTheme.NoActionBar" />
+          </resources>
+          XML_STYLES_EOF
+          mkdir -p "$(dirname 'android/app/src/main/res/values/cl_colors.xml')"
+          cat > 'android/app/src/main/res/values/cl_colors.xml' <<'XML_COLORS_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <color name="cl_icon_bg">#000000</color>
+          </resources>
+          XML_COLORS_EOF
+          mkdir -p "$(dirname 'android/app/src/main/res/drawable/ic_cl_fg.xml')"
+          cat > 'android/app/src/main/res/drawable/ic_cl_fg.xml' <<'XML_FG_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="108dp"
+              android:height="108dp"
+              android:viewportWidth="108"
+              android:viewportHeight="108">
+              <path
+                  android:strokeColor="#FFFFFF"
+                  android:strokeWidth="5"
+                  android:fillColor="#00000000"
+                  android:pathData="M54,54m-20,0a20,20 0 1,0 40,0a20,20 0 1,0 -40,0" />
+              <path
+                  android:fillColor="#FFFFFF"
+                  android:pathData="M54,54m-6,0a6,6 0 1,0 12,0a6,6 0 1,0 -12,0" />
+          </vector>
+          XML_FG_EOF
+          mkdir -p "$(dirname 'android/app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml')"
+          cat > 'android/app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml' <<'XML_IC1_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+              <background android:drawable="@color/cl_icon_bg" />
+              <foreground android:drawable="@drawable/ic_cl_fg" />
+              <monochrome android:drawable="@drawable/ic_cl_fg" />
+          </adaptive-icon>
+          XML_IC1_EOF
+          mkdir -p "$(dirname 'android/app/src/main/res/mipmap-anydpi-v26/ic_launcher_round.xml')"
+          cat > 'android/app/src/main/res/mipmap-anydpi-v26/ic_launcher_round.xml' <<'XML_IC2_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+              <background android:drawable="@color/cl_icon_bg" />
+              <foreground android:drawable="@drawable/ic_cl_fg" />
+              <monochrome android:drawable="@drawable/ic_cl_fg" />
+          </adaptive-icon>
+          XML_IC2_EOF
+
+      - name: Patch manifest and gradle variables
+        run: |
+          set -e
+          mkdir -p "$(dirname '/tmp/patch_android.py')"
+          cat > '/tmp/patch_android.py' <<'PY_PATCH_EOF'
+          import re, sys
+          # ---- AndroidManifest.xml ----
+          p = 'android/app/src/main/AndroidManifest.xml'
+          s = open(p, encoding='utf-8').read()
+
+          perms = (
+              '    <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />\n'
+              '    <uses-permission android:name="android.permission.REQUEST_DELETE_PACKAGES" />\n'
+          )
+          if 'QUERY_ALL_PACKAGES' not in s:
+              s = s.replace('</manifest>', perms + '</manifest>')
+
+          m = re.search(r'<activity\b[^>]*>', s, re.S)
+          assert m and not m.group(0).endswith('/>'), 'activity tag not found'
+          tag = m.group(0)
+          def set_attr(t, k, v):
+              t = re.sub(r'\s+android:%s="[^"]*"' % k, '', t)
+              return t[:-1].rstrip() + '\n            android:%s="%s">' % (k, v)
+          for k, v in [('theme', '@style/AppTheme.NoActionBar'), ('launchMode', 'singleTask'),
+                       ('screenOrientation', 'portrait'), ('windowSoftInputMode', 'adjustResize'),
+                       ('stateNotNeeded', 'true')]:
+              tag = set_attr(tag, k, v)
+          s = s.replace(m.group(0), tag, 1)
+
+          home_filter = (
+              '\n            <intent-filter>\n'
+              '                <action android:name="android.intent.action.MAIN" />\n'
+              '                <category android:name="android.intent.category.HOME" />\n'
+              '                <category android:name="android.intent.category.DEFAULT" />\n'
+              '            </intent-filter>'
+          )
+          if 'android.intent.category.HOME' not in s:
+              s = s.replace('</intent-filter>', '</intent-filter>' + home_filter, 1)
+          open(p, 'w', encoding='utf-8').write(s)
+
+          for needle in ['android.intent.category.HOME', 'android.intent.category.LAUNCHER',
+                         'QUERY_ALL_PACKAGES', 'REQUEST_DELETE_PACKAGES', 'singleTask', 'AppTheme.NoActionBar']:
+              assert needle in s, 'manifest patch failed: ' + needle
+
+          # ---- minSdk 26 (adaptive icon APIs, ContextCompat receivers) ----
+          v = 'android/variables.gradle'
+          t = open(v, encoding='utf-8').read()
+          t2 = re.sub(r'minSdkVersion\s*=\s*\d+', 'minSdkVersion = 26', t)
+          assert 'minSdkVersion = 26' in t2, 'variables.gradle patch failed'
+          open(v, 'w', encoding='utf-8').write(t2)
+          print('patch ok')
+          PY_PATCH_EOF
+          python3 /tmp/patch_android.py
+
+      - name: Sync web assets
+        run: npx cap sync android
+
+      - name: Restore signing key cache (keeps updates installable)
+        uses: actions/cache@v4
+        with:
+          path: ~/.android/debug.keystore
+          key: collied-launcher-debug-keystore-v1
+
+      - name: Build debug APK
+        working-directory: android
+        run: ./gradlew assembleDebug --no-daemon --stacktrace
+
+      - name: Name the APK
+        run: |
+          set -e
+          mkdir -p dist
+          NAME="Collied-Launcher-${GITHUB_REF_NAME//\//-}.apk"
+          cp android/app/build/outputs/apk/debug/app-debug.apk "dist/$NAME"
+          echo "APK_PATH=dist/$NAME" >> "$GITHUB_ENV"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Collied-Launcher-APK
+          path: dist/*.apk
+
+      - name: Publish GitHub Release (tags only)
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" "$APK_PATH" --title "Collied Launcher $GITHUB_REF_NAME" --notes-file RELEASE_NOTES.md
